@@ -1,0 +1,6 @@
+{
+  "name": "AgriERP 360",
+  "description": "Enterprise Agribusiness Management ERP inspired by SAP S/4HANA Fiori for AgroSphere Industries Pvt. Ltd.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

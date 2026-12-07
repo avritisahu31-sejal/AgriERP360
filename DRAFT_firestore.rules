@@ -1,0 +1,1630 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function validStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function validReqStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function validNum(val) {
+      return (val is int || val is float);
+    }
+
+    function validNonNegNum(val) {
+      return validNum(val) && val >= 0;
+    }
+
+    function hasBaseFields(data) {
+      return data.tenantId == 'agrosphere_industries'
+        && validReqStr(data.createdBy, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'avriti.0251mba388@dgu.ac.in';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'System Administrator'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function canWrite() {
+      return isAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role != 'Management Viewer'
+      );
+    }
+
+    function createMetaValid(data) {
+      return data.createdBy == request.auth.uid
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function updateMetaValid(data, prev) {
+      return data.createdBy == prev.createdBy
+        && data.createdAt == prev.createdAt
+        && data.updatedAt == request.time;
+    }
+
+    // --- Connection Check Document ---
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // --- 1. Users (Work Profile - No PII) ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'employeeId', 'displayName', 'role', 'department',
+          'active', 'approvalLimit', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'employeeId', 'displayName', 'role', 'department',
+          'active', 'approvalLimit', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && validReqStr(data.uid, 128)
+        && validReqStr(data.employeeId, 32)
+        && validReqStr(data.displayName, 120)
+        && validReqStr(data.role, 64)
+        && validReqStr(data.department, 64)
+        && data.active is bool
+        && validNonNegNum(data.approvalLimit);
+    }
+
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && resource.data.uid == request.auth.uid;
+      allow create: if isVerified() && isValidId(userId) && isValidUserProfile(incoming())
+        && createMetaValid(incoming())
+        && (
+          isAdmin()
+          || (request.auth.uid == userId && incoming().uid == request.auth.uid && incoming().role != 'System Administrator')
+        );
+      allow update: if isVerified() && isValidId(userId) && isValidUserProfile(incoming())
+        && updateMetaValid(incoming(), existing())
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().uid == existing().uid
+            && incoming().role == existing().role
+            && incoming().approvalLimit == existing().approvalLimit
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // Isolated PII Subcollection
+      match /private/{docId} {
+        allow get: if isVerified() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && resource.data.uid == request.auth.uid;
+        allow create: if isVerified() && isValidId(userId) && isValidId(docId)
+          && incoming().keys().hasAll(['uid', 'email', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'email', 'phone', 'address', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+          && hasBaseFields(incoming())
+          && validReqStr(incoming().uid, 128)
+          && validReqStr(incoming().email, 180)
+          && createMetaValid(incoming())
+          && (isOwner(userId) || isAdmin());
+        allow update: if isVerified() && isValidId(userId) && isValidId(docId)
+          && incoming().keys().hasAll(['uid', 'email', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'email', 'phone', 'address', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+          && hasBaseFields(incoming())
+          && validReqStr(incoming().uid, 128)
+          && validReqStr(incoming().email, 180)
+          && updateMetaValid(incoming(), existing())
+          && (isOwner(userId) || isAdmin());
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    // --- 2. Roles ---
+    function isValidRole(data) {
+      return data.keys().hasAll(['id', 'name', 'description', 'permissions', 'approvalLimit', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'permissions', 'approvalLimit', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.name, 64)
+        && validStr(data.description, 300)
+        && data.permissions is list && data.permissions.size() <= 30 && (data.permissions.size() == 0 || data.permissions[0] is string)
+        && validNonNegNum(data.approvalLimit);
+    }
+
+    match /roles/{roleId} {
+      allow get: if isVerified() && isValidId(roleId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if (isAdmin() || (!exists(/databases/$(database)/documents/config/agrosphere_seed) && canWrite())) && isValidId(roleId) && isValidRole(incoming()) && createMetaValid(incoming());
+      allow update: if isAdmin() && isValidId(roleId) && isValidRole(incoming()) && updateMetaValid(incoming(), existing());
+      allow delete: if isAdmin() && isValidId(roleId);
+    }
+
+    // --- 2b. Staff Roster (Non-PII Directory) ---
+    function isValidStaffRoster(data) {
+      return data.keys().hasAll([
+          'id', 'employeeId', 'displayName', 'role', 'department', 'location',
+          'approvalLimit', 'active', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'employeeId', 'displayName', 'role', 'department', 'location',
+          'approvalLimit', 'active', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.employeeId, 32)
+        && validReqStr(data.displayName, 120)
+        && validReqStr(data.role, 64)
+        && validReqStr(data.department, 64)
+        && validStr(data.location, 80)
+        && validNonNegNum(data.approvalLimit)
+        && data.active is bool;
+    }
+
+    match /staff_roster/{rosterId} {
+      allow get: if isVerified() && isValidId(rosterId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if (isAdmin() || (!exists(/databases/$(database)/documents/config/agrosphere_seed) && canWrite())) && isValidId(rosterId) && isValidStaffRoster(incoming()) && createMetaValid(incoming());
+      allow update: if isAdmin() && isValidId(rosterId) && isValidStaffRoster(incoming()) && updateMetaValid(incoming(), existing());
+      allow delete: if isAdmin() && isValidId(rosterId);
+    }
+
+    // --- 3. Farmers ---
+    function isValidFarmer(data) {
+      return data.keys().hasAll([
+          'id', 'farmerCode', 'fullName', 'phone', 'village', 'district', 'state', 'pinCode',
+          'ownedLandAcres', 'leasedLandAcres', 'totalLandAcres', 'soilType', 'irrigationType',
+          'currentCrop', 'cropHistory', 'seasonalPlan', 'kycStatus', 'kycDocNumber',
+          'bankAccountNumber', 'bankIfsc', 'bankName', 'verified', 'performanceScore',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'farmerCode', 'fullName', 'phone', 'village', 'district', 'state', 'pinCode',
+          'ownedLandAcres', 'leasedLandAcres', 'totalLandAcres', 'soilType', 'irrigationType',
+          'currentCrop', 'cropHistory', 'seasonalPlan', 'kycStatus', 'kycDocNumber',
+          'bankAccountNumber', 'bankIfsc', 'bankName', 'verified', 'performanceScore',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.farmerCode, 32)
+        && validReqStr(data.fullName, 120)
+        && validReqStr(data.phone, 32)
+        && validReqStr(data.village, 80)
+        && validReqStr(data.district, 80)
+        && validReqStr(data.state, 80)
+        && validReqStr(data.pinCode, 16)
+        && validNonNegNum(data.ownedLandAcres)
+        && validNonNegNum(data.leasedLandAcres)
+        && validNonNegNum(data.totalLandAcres)
+        && validStr(data.soilType, 64)
+        && validStr(data.irrigationType, 64)
+        && validStr(data.currentCrop, 80)
+        && validStr(data.cropHistory, 300)
+        && validStr(data.seasonalPlan, 200)
+        && validStr(data.kycStatus, 32)
+        && validStr(data.kycDocNumber, 64)
+        && validStr(data.bankAccountNumber, 40)
+        && validStr(data.bankIfsc, 20)
+        && validStr(data.bankName, 100)
+        && data.verified is bool
+        && validNonNegNum(data.performanceScore)
+        && validReqStr(data.status, 32);
+    }
+
+    match /farmers/{farmerId} {
+      allow get: if isVerified() && isValidId(farmerId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(farmerId) && isValidFarmer(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(farmerId) && isValidFarmer(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'phone', 'village', 'district', 'state', 'pinCode',
+          'ownedLandAcres', 'leasedLandAcres', 'totalLandAcres', 'soilType', 'irrigationType',
+          'currentCrop', 'cropHistory', 'seasonalPlan', 'kycStatus', 'kycDocNumber',
+          'bankAccountNumber', 'bankIfsc', 'bankName', 'verified', 'performanceScore',
+          'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(farmerId);
+    }
+
+    // --- 4. Farms ---
+    function isValidFarm(data) {
+      return data.keys().hasAll([
+          'id', 'farmCode', 'farmerId', 'farmerName', 'location', 'district', 'state',
+          'gpsCoordinates', 'areaAcres', 'areaHectares', 'soilHealthIndex', 'soilPh',
+          'irrigationMethod', 'currentCropCycle', 'nextHarvestDate', 'activityLog',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'farmCode', 'farmerId', 'farmerName', 'location', 'district', 'state',
+          'gpsCoordinates', 'areaAcres', 'areaHectares', 'soilHealthIndex', 'soilPh',
+          'irrigationMethod', 'currentCropCycle', 'nextHarvestDate', 'activityLog',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.farmCode, 32)
+        && validReqStr(data.farmerId, 128)
+        && validReqStr(data.farmerName, 120)
+        && validReqStr(data.location, 160)
+        && validStr(data.district, 80)
+        && validStr(data.state, 80)
+        && validStr(data.gpsCoordinates, 64)
+        && validNonNegNum(data.areaAcres)
+        && validNonNegNum(data.areaHectares)
+        && validNonNegNum(data.soilHealthIndex)
+        && validNonNegNum(data.soilPh)
+        && validStr(data.irrigationMethod, 64)
+        && validStr(data.currentCropCycle, 100)
+        && validStr(data.nextHarvestDate, 32)
+        && validStr(data.activityLog, 500)
+        && validReqStr(data.status, 32);
+    }
+
+    match /farms/{farmId} {
+      allow get: if isVerified() && isValidId(farmId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(farmId) && isValidFarm(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(farmId) && isValidFarm(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'location', 'district', 'state', 'gpsCoordinates', 'areaAcres', 'areaHectares',
+          'soilHealthIndex', 'soilPh', 'irrigationMethod', 'currentCropCycle',
+          'nextHarvestDate', 'activityLog', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(farmId);
+    }
+
+    // --- 5. Crops ---
+    function isValidCrop(data) {
+      return data.keys().hasAll([
+          'id', 'cropCode', 'cropName', 'variety', 'season', 'durationDays',
+          'seedRateKgPerHa', 'fertiliserKgPerHa', 'pesticideLPerHa',
+          'standardYieldQtlPerHa', 'mspPerQtl', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'cropCode', 'cropName', 'variety', 'season', 'durationDays',
+          'seedRateKgPerHa', 'fertiliserKgPerHa', 'pesticideLPerHa',
+          'standardYieldQtlPerHa', 'mspPerQtl', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.cropCode, 32)
+        && validReqStr(data.cropName, 80)
+        && validReqStr(data.variety, 80)
+        && validReqStr(data.season, 32)
+        && validNonNegNum(data.durationDays)
+        && validNonNegNum(data.seedRateKgPerHa)
+        && validNonNegNum(data.fertiliserKgPerHa)
+        && validNonNegNum(data.pesticideLPerHa)
+        && validNonNegNum(data.standardYieldQtlPerHa)
+        && validNonNegNum(data.mspPerQtl)
+        && validReqStr(data.status, 32);
+    }
+
+    match /crops/{cropId} {
+      allow get: if isVerified() && isValidId(cropId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(cropId) && isValidCrop(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(cropId) && isValidCrop(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'cropName', 'variety', 'season', 'durationDays', 'seedRateKgPerHa',
+          'fertiliserKgPerHa', 'pesticideLPerHa', 'standardYieldQtlPerHa', 'mspPerQtl', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(cropId);
+    }
+
+    // --- 6. Crop Cycles ---
+    function isValidCropCycle(data) {
+      return data.keys().hasAll([
+          'id', 'cycleCode', 'farmId', 'farmName', 'farmerId', 'cropId', 'cropName',
+          'variety', 'season', 'sowingDate', 'expectedHarvestDate', 'cultivatedAreaHa',
+          'seedReqKg', 'fertiliserReqKg', 'pesticideReqL', 'plannedProductionQtl',
+          'actualProductionQtl', 'productionCostInr', 'revenueInr', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'cycleCode', 'farmId', 'farmName', 'farmerId', 'cropId', 'cropName',
+          'variety', 'season', 'sowingDate', 'expectedHarvestDate', 'cultivatedAreaHa',
+          'seedReqKg', 'fertiliserReqKg', 'pesticideReqL', 'plannedProductionQtl',
+          'actualProductionQtl', 'productionCostInr', 'revenueInr', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.cycleCode, 32)
+        && validReqStr(data.farmId, 128)
+        && validStr(data.farmName, 120)
+        && validStr(data.farmerId, 128)
+        && validStr(data.cropId, 128)
+        && validReqStr(data.cropName, 80)
+        && validStr(data.variety, 80)
+        && validReqStr(data.season, 32)
+        && validStr(data.sowingDate, 32)
+        && validStr(data.expectedHarvestDate, 32)
+        && validNonNegNum(data.cultivatedAreaHa)
+        && validNonNegNum(data.seedReqKg)
+        && validNonNegNum(data.fertiliserReqKg)
+        && validNonNegNum(data.pesticideReqL)
+        && validNonNegNum(data.plannedProductionQtl)
+        && validNonNegNum(data.actualProductionQtl)
+        && validNonNegNum(data.productionCostInr)
+        && validNonNegNum(data.revenueInr)
+        && validReqStr(data.status, 32);
+    }
+
+    match /crop_cycles/{cycleId} {
+      allow get: if isVerified() && isValidId(cycleId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(cycleId) && isValidCropCycle(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(cycleId) && isValidCropCycle(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'actualProductionQtl', 'productionCostInr', 'revenueInr', 'expectedHarvestDate', 'status', 'updatedAt'
+         ]))
+      );
+      allow delete: if isAdmin() && isValidId(cycleId);
+    }
+
+    // --- 7. Suppliers ---
+    function isValidSupplier(data) {
+      return data.keys().hasAll([
+          'id', 'supplierCode', 'name', 'category', 'gstin', 'contactPerson', 'phone',
+          'email', 'city', 'state', 'kycVerified', 'leadTimeDays', 'qualityRating',
+          'deliveryScore', 'pricingScore', 'overallScore', 'riskLevel', 'paymentTerms',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'supplierCode', 'name', 'category', 'gstin', 'contactPerson', 'phone',
+          'email', 'city', 'state', 'kycVerified', 'leadTimeDays', 'qualityRating',
+          'deliveryScore', 'pricingScore', 'overallScore', 'riskLevel', 'paymentTerms',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.supplierCode, 32)
+        && validReqStr(data.name, 160)
+        && validReqStr(data.category, 64)
+        && validStr(data.gstin, 32)
+        && validStr(data.contactPerson, 120)
+        && validStr(data.phone, 32)
+        && validStr(data.email, 160)
+        && validReqStr(data.city, 80)
+        && validReqStr(data.state, 80)
+        && data.kycVerified is bool
+        && validNonNegNum(data.leadTimeDays)
+        && validNonNegNum(data.qualityRating)
+        && validNonNegNum(data.deliveryScore)
+        && validNonNegNum(data.pricingScore)
+        && validNonNegNum(data.overallScore)
+        && validStr(data.riskLevel, 32)
+        && validStr(data.paymentTerms, 64)
+        && validReqStr(data.status, 32);
+    }
+
+    match /suppliers/{supplierId} {
+      allow get: if isVerified() && isValidId(supplierId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(supplierId) && isValidSupplier(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(supplierId) && isValidSupplier(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'gstin', 'contactPerson', 'phone', 'email', 'city', 'state',
+          'kycVerified', 'leadTimeDays', 'qualityRating', 'deliveryScore', 'pricingScore',
+          'overallScore', 'riskLevel', 'paymentTerms', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(supplierId);
+    }
+
+    // --- 8. Customers ---
+    function isValidCustomer(data) {
+      return data.keys().hasAll([
+          'id', 'customerCode', 'name', 'customerType', 'gstin', 'contactPerson', 'phone',
+          'email', 'city', 'state', 'creditLimitInr', 'outstandingBalanceInr', 'paymentTerms',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'customerCode', 'name', 'customerType', 'gstin', 'contactPerson', 'phone',
+          'email', 'city', 'state', 'creditLimitInr', 'outstandingBalanceInr', 'paymentTerms',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.customerCode, 32)
+        && validReqStr(data.name, 160)
+        && validReqStr(data.customerType, 64)
+        && validStr(data.gstin, 32)
+        && validStr(data.contactPerson, 120)
+        && validStr(data.phone, 32)
+        && validStr(data.email, 160)
+        && validReqStr(data.city, 80)
+        && validReqStr(data.state, 80)
+        && validNonNegNum(data.creditLimitInr)
+        && validNonNegNum(data.outstandingBalanceInr)
+        && validStr(data.paymentTerms, 64)
+        && validReqStr(data.status, 32);
+    }
+
+    match /customers/{customerId} {
+      allow get: if isVerified() && isValidId(customerId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(customerId) && isValidCustomer(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(customerId) && isValidCustomer(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'customerType', 'gstin', 'contactPerson', 'phone', 'email', 'city', 'state',
+          'creditLimitInr', 'outstandingBalanceInr', 'paymentTerms', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(customerId);
+    }
+
+    // --- 9. Commodities ---
+    function isValidCommodity(data) {
+      return data.keys().hasAll([
+          'id', 'commodityCode', 'name', 'category', 'grade', 'moistureSpecMax',
+          'foreignMatterMax', 'mspInrPerQtl', 'mandiPriceInrPerQtl', 'marketPriceInrPerQtl',
+          'priceSourceLabel', 'previousPriceInrPerQtl', 'unit', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'commodityCode', 'name', 'category', 'grade', 'moistureSpecMax',
+          'foreignMatterMax', 'mspInrPerQtl', 'mandiPriceInrPerQtl', 'marketPriceInrPerQtl',
+          'priceSourceLabel', 'previousPriceInrPerQtl', 'unit', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.commodityCode, 32)
+        && validReqStr(data.name, 120)
+        && validReqStr(data.category, 64)
+        && validReqStr(data.grade, 32)
+        && validNonNegNum(data.moistureSpecMax)
+        && validNonNegNum(data.foreignMatterMax)
+        && validNonNegNum(data.mspInrPerQtl)
+        && validNonNegNum(data.mandiPriceInrPerQtl)
+        && validNonNegNum(data.marketPriceInrPerQtl)
+        && validStr(data.priceSourceLabel, 120)
+        && validNonNegNum(data.previousPriceInrPerQtl)
+        && validStr(data.unit, 16)
+        && validReqStr(data.status, 32);
+    }
+
+    match /commodities/{commodityId} {
+      allow get: if isVerified() && isValidId(commodityId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(commodityId) && isValidCommodity(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(commodityId) && isValidCommodity(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'grade', 'moistureSpecMax', 'foreignMatterMax', 'mspInrPerQtl',
+          'mandiPriceInrPerQtl', 'marketPriceInrPerQtl', 'priceSourceLabel',
+          'previousPriceInrPerQtl', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(commodityId);
+    }
+
+    // --- 10. Commodity Contracts ---
+    function isValidCommodityContract(data) {
+      return data.keys().hasAll([
+          'id', 'contractNo', 'contractType', 'commodityId', 'commodityName',
+          'counterpartyName', 'quantityQtl', 'contractPricePerQtl', 'marketPriceAtSign',
+          'expiryDate', 'marginInr', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'contractNo', 'contractType', 'commodityId', 'commodityName',
+          'counterpartyName', 'quantityQtl', 'contractPricePerQtl', 'marketPriceAtSign',
+          'expiryDate', 'marginInr', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.contractNo, 32)
+        && validReqStr(data.contractType, 32)
+        && validReqStr(data.commodityId, 128)
+        && validStr(data.commodityName, 120)
+        && validStr(data.counterpartyName, 160)
+        && validNonNegNum(data.quantityQtl)
+        && validNonNegNum(data.contractPricePerQtl)
+        && validNonNegNum(data.marketPriceAtSign)
+        && validStr(data.expiryDate, 32)
+        && validNum(data.marginInr)
+        && validReqStr(data.status, 32);
+    }
+
+    match /commodity_contracts/{contractId} {
+      allow get: if isVerified() && isValidId(contractId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(contractId) && isValidCommodityContract(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(contractId) && isValidCommodityContract(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['marginInr', 'status', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(contractId);
+    }
+
+    // --- 11. Materials ---
+    function isValidMaterial(data) {
+      return data.keys().hasAll([
+          'id', 'materialCode', 'name', 'category', 'unit', 'standardPriceInr',
+          'gstPercent', 'safetyStock', 'reorderLevel', 'minStock', 'maxStock',
+          'perishable', 'tempSensitive', 'abcClass', 'fsnClass', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'materialCode', 'name', 'category', 'unit', 'standardPriceInr',
+          'gstPercent', 'safetyStock', 'reorderLevel', 'minStock', 'maxStock',
+          'perishable', 'tempSensitive', 'abcClass', 'fsnClass', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.materialCode, 32)
+        && validReqStr(data.name, 160)
+        && validReqStr(data.category, 64)
+        && validReqStr(data.unit, 16)
+        && validNonNegNum(data.standardPriceInr)
+        && validNonNegNum(data.gstPercent)
+        && validNonNegNum(data.safetyStock)
+        && validNonNegNum(data.reorderLevel)
+        && validNonNegNum(data.minStock)
+        && validNonNegNum(data.maxStock)
+        && data.perishable is bool
+        && data.tempSensitive is bool
+        && validStr(data.abcClass, 8)
+        && validStr(data.fsnClass, 8)
+        && validReqStr(data.status, 32);
+    }
+
+    match /materials/{materialId} {
+      allow get: if isVerified() && isValidId(materialId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(materialId) && isValidMaterial(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(materialId) && isValidMaterial(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'standardPriceInr', 'gstPercent', 'safetyStock', 'reorderLevel',
+          'minStock', 'maxStock', 'abcClass', 'fsnClass', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(materialId);
+    }
+
+    // --- 12. Purchase Requisitions ---
+    function isValidPurchaseRequisition(data) {
+      return data.keys().hasAll([
+          'id', 'prNumber', 'requestedBy', 'department', 'category', 'materialId',
+          'materialName', 'quantity', 'unit', 'estimatedCostInr', 'requiredDate',
+          'priority', 'status', 'approvedBy', 'notes', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'prNumber', 'requestedBy', 'department', 'category', 'materialId',
+          'materialName', 'quantity', 'unit', 'estimatedCostInr', 'requiredDate',
+          'priority', 'status', 'approvedBy', 'notes', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.prNumber, 32)
+        && validStr(data.requestedBy, 120)
+        && validStr(data.department, 64)
+        && validStr(data.category, 64)
+        && validReqStr(data.materialId, 128)
+        && validReqStr(data.materialName, 160)
+        && validNonNegNum(data.quantity)
+        && validStr(data.unit, 16)
+        && validNonNegNum(data.estimatedCostInr)
+        && validStr(data.requiredDate, 32)
+        && validStr(data.priority, 32)
+        && validReqStr(data.status, 32)
+        && validStr(data.approvedBy, 120)
+        && validStr(data.notes, 400);
+    }
+
+    match /purchase_requisitions/{prId} {
+      allow get: if isVerified() && isValidId(prId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(prId) && isValidPurchaseRequisition(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(prId) && isValidPurchaseRequisition(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedBy', 'notes', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(prId);
+    }
+
+    // --- 13. Quotations (RFQ) ---
+    function isValidQuotation(data) {
+      return data.keys().hasAll([
+          'id', 'rfqNumber', 'prId', 'prNumber', 'materialId', 'materialName',
+          'quantity', 'unit', 'supplierId', 'supplierName', 'quotedUnitPriceInr',
+          'gstPercent', 'deliveryDays', 'qualityGrade', 'moisturePercent',
+          'totalQuoteInr', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'rfqNumber', 'prId', 'prNumber', 'materialId', 'materialName',
+          'quantity', 'unit', 'supplierId', 'supplierName', 'quotedUnitPriceInr',
+          'gstPercent', 'deliveryDays', 'qualityGrade', 'moisturePercent',
+          'totalQuoteInr', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.rfqNumber, 32)
+        && validStr(data.prId, 128)
+        && validStr(data.prNumber, 32)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validNonNegNum(data.quantity)
+        && validStr(data.unit, 16)
+        && validReqStr(data.supplierId, 128)
+        && validStr(data.supplierName, 160)
+        && validNonNegNum(data.quotedUnitPriceInr)
+        && validNonNegNum(data.gstPercent)
+        && validNonNegNum(data.deliveryDays)
+        && validStr(data.qualityGrade, 32)
+        && validNonNegNum(data.moisturePercent)
+        && validNonNegNum(data.totalQuoteInr)
+        && validReqStr(data.status, 32);
+    }
+
+    match /quotations/{rfqId} {
+      allow get: if isVerified() && isValidId(rfqId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(rfqId) && isValidQuotation(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(rfqId) && isValidQuotation(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'quotedUnitPriceInr', 'totalQuoteInr', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(rfqId);
+    }
+
+    // --- 14. Purchase Orders ---
+    function isValidPurchaseOrder(data) {
+      return data.keys().hasAll([
+          'id', 'poNumber', 'prNumber', 'sourceType', 'supplierId', 'supplierName',
+          'materialId', 'materialName', 'category', 'quantity', 'unit', 'unitPriceInr',
+          'qualityGrade', 'moisturePercent', 'gstPercent', 'gstAmountInr', 'totalAmountInr',
+          'orderDate', 'expectedDeliveryDate', 'warehouseId', 'requiresApproval',
+          'approvedBy', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'poNumber', 'prNumber', 'sourceType', 'supplierId', 'supplierName',
+          'materialId', 'materialName', 'category', 'quantity', 'unit', 'unitPriceInr',
+          'qualityGrade', 'moisturePercent', 'gstPercent', 'gstAmountInr', 'totalAmountInr',
+          'orderDate', 'expectedDeliveryDate', 'warehouseId', 'requiresApproval',
+          'approvedBy', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.poNumber, 32)
+        && validStr(data.prNumber, 32)
+        && validStr(data.sourceType, 32)
+        && validReqStr(data.supplierId, 128)
+        && validReqStr(data.supplierName, 160)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validStr(data.category, 64)
+        && validNonNegNum(data.quantity)
+        && validStr(data.unit, 16)
+        && validNonNegNum(data.unitPriceInr)
+        && validStr(data.qualityGrade, 32)
+        && validNonNegNum(data.moisturePercent)
+        && validNonNegNum(data.gstPercent)
+        && validNonNegNum(data.gstAmountInr)
+        && validNonNegNum(data.totalAmountInr)
+        && validStr(data.orderDate, 32)
+        && validStr(data.expectedDeliveryDate, 32)
+        && validStr(data.warehouseId, 128)
+        && data.requiresApproval is bool
+        && validStr(data.approvedBy, 120)
+        && validReqStr(data.status, 32);
+    }
+
+    match /purchase_orders/{poId} {
+      allow get: if isVerified() && isValidId(poId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(poId) && isValidPurchaseOrder(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(poId) && isValidPurchaseOrder(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedBy', 'expectedDeliveryDate', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(poId);
+    }
+
+    // --- 15. Goods Receipts ---
+    function isValidGoodsReceipt(data) {
+      return data.keys().hasAll([
+          'id', 'grnNumber', 'poId', 'poNumber', 'supplierName', 'materialId',
+          'materialName', 'warehouseId', 'warehouseName', 'binId', 'receivedQty',
+          'unit', 'batchNumber', 'expiryDate', 'moisturePercent', 'qualityStatus',
+          'status', 'receivedDate', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'grnNumber', 'poId', 'poNumber', 'supplierName', 'materialId',
+          'materialName', 'warehouseId', 'warehouseName', 'binId', 'receivedQty',
+          'unit', 'batchNumber', 'expiryDate', 'moisturePercent', 'qualityStatus',
+          'status', 'receivedDate', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.grnNumber, 32)
+        && validReqStr(data.poId, 128)
+        && validStr(data.poNumber, 32)
+        && validStr(data.supplierName, 160)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validReqStr(data.warehouseId, 128)
+        && validStr(data.warehouseName, 120)
+        && validStr(data.binId, 128)
+        && validNonNegNum(data.receivedQty)
+        && validStr(data.unit, 16)
+        && validReqStr(data.batchNumber, 48)
+        && validStr(data.expiryDate, 32)
+        && validNonNegNum(data.moisturePercent)
+        && validStr(data.qualityStatus, 32)
+        && validReqStr(data.status, 32)
+        && validStr(data.receivedDate, 32);
+    }
+
+    match /goods_receipts/{grnId} {
+      allow get: if isVerified() && isValidId(grnId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(grnId) && isValidGoodsReceipt(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(grnId) && isValidGoodsReceipt(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Rejected' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['qualityStatus', 'status', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(grnId);
+    }
+
+    // --- 16. Quality Inspections ---
+    function isValidQualityInspection(data) {
+      return data.keys().hasAll([
+          'id', 'inspectionNo', 'sourceType', 'referenceId', 'referenceNo', 'batchNumber',
+          'materialId', 'materialName', 'supplierOrFarmerName', 'sampleSizeKg',
+          'moisturePercent', 'foreignMatterPercent', 'weightVerified', 'gradeAssigned',
+          'ncrRequired', 'capaNotes', 'certificateNo', 'inspectorName', 'inspectionDate',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'inspectionNo', 'sourceType', 'referenceId', 'referenceNo', 'batchNumber',
+          'materialId', 'materialName', 'supplierOrFarmerName', 'sampleSizeKg',
+          'moisturePercent', 'foreignMatterPercent', 'weightVerified', 'gradeAssigned',
+          'ncrRequired', 'capaNotes', 'certificateNo', 'inspectorName', 'inspectionDate',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.inspectionNo, 32)
+        && validStr(data.sourceType, 32)
+        && validReqStr(data.referenceId, 128)
+        && validStr(data.referenceNo, 32)
+        && validReqStr(data.batchNumber, 48)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validStr(data.supplierOrFarmerName, 160)
+        && validNonNegNum(data.sampleSizeKg)
+        && validNonNegNum(data.moisturePercent)
+        && validNonNegNum(data.foreignMatterPercent)
+        && data.weightVerified is bool
+        && validStr(data.gradeAssigned, 32)
+        && data.ncrRequired is bool
+        && validStr(data.capaNotes, 400)
+        && validStr(data.certificateNo, 48)
+        && validStr(data.inspectorName, 120)
+        && validStr(data.inspectionDate, 32)
+        && validReqStr(data.status, 32);
+    }
+
+    match /quality_inspections/{qiId} {
+      allow get: if isVerified() && isValidId(qiId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(qiId) && isValidQualityInspection(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(qiId) && isValidQualityInspection(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Approved' && existing().status != 'Rejected' &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'moisturePercent', 'foreignMatterPercent', 'weightVerified', 'gradeAssigned',
+           'ncrRequired', 'capaNotes', 'certificateNo', 'inspectorName', 'status', 'updatedAt'
+         ]))
+      );
+      allow delete: if isAdmin() && isValidId(qiId);
+    }
+
+    // --- 17. Inventory Balances ---
+    function isValidInventoryBalance(data) {
+      return data.keys().hasAll([
+          'id', 'materialId', 'materialCode', 'materialName', 'category', 'warehouseId',
+          'warehouseName', 'unit', 'openingStock', 'goodsReceived', 'transfersIn',
+          'goodsIssued', 'transfersOut', 'adjustmentQty', 'availableStock', 'unitCostInr',
+          'valuationInr', 'reorderLevel', 'safetyStock', 'abcClass', 'fsnClass',
+          'turnoverRatio', 'lastMovementDate', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'materialId', 'materialCode', 'materialName', 'category', 'warehouseId',
+          'warehouseName', 'unit', 'openingStock', 'goodsReceived', 'transfersIn',
+          'goodsIssued', 'transfersOut', 'adjustmentQty', 'availableStock', 'unitCostInr',
+          'valuationInr', 'reorderLevel', 'safetyStock', 'abcClass', 'fsnClass',
+          'turnoverRatio', 'lastMovementDate', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialCode, 32)
+        && validStr(data.materialName, 160)
+        && validStr(data.category, 64)
+        && validReqStr(data.warehouseId, 128)
+        && validStr(data.warehouseName, 120)
+        && validStr(data.unit, 16)
+        && validNonNegNum(data.openingStock)
+        && validNonNegNum(data.goodsReceived)
+        && validNonNegNum(data.transfersIn)
+        && validNonNegNum(data.goodsIssued)
+        && validNonNegNum(data.transfersOut)
+        && validNum(data.adjustmentQty)
+        && validNum(data.availableStock)
+        && validNonNegNum(data.unitCostInr)
+        && validNum(data.valuationInr)
+        && validNonNegNum(data.reorderLevel)
+        && validNonNegNum(data.safetyStock)
+        && validStr(data.abcClass, 8)
+        && validStr(data.fsnClass, 8)
+        && validNonNegNum(data.turnoverRatio)
+        && validStr(data.lastMovementDate, 32);
+    }
+
+    match /inventory/{invId} {
+      allow get: if isVerified() && isValidId(invId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(invId) && isValidInventoryBalance(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(invId) && isValidInventoryBalance(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'goodsReceived', 'transfersIn', 'goodsIssued', 'transfersOut',
+          'adjustmentQty', 'availableStock', 'valuationInr', 'lastMovementDate', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(invId);
+    }
+
+    // --- 18. Inventory Batches ---
+    function isValidInventoryBatch(data) {
+      return data.keys().hasAll([
+          'id', 'batchNumber', 'lotNumber', 'materialId', 'materialName', 'warehouseId',
+          'warehouseName', 'binCode', 'quantity', 'unit', 'receivedDate', 'expiryDate',
+          'temperatureC', 'moisturePercent', 'qualityGrade', 'qualityStatus', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'batchNumber', 'lotNumber', 'materialId', 'materialName', 'warehouseId',
+          'warehouseName', 'binCode', 'quantity', 'unit', 'receivedDate', 'expiryDate',
+          'temperatureC', 'moisturePercent', 'qualityGrade', 'qualityStatus', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.batchNumber, 48)
+        && validStr(data.lotNumber, 48)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validReqStr(data.warehouseId, 128)
+        && validStr(data.warehouseName, 120)
+        && validStr(data.binCode, 32)
+        && validNonNegNum(data.quantity)
+        && validStr(data.unit, 16)
+        && validStr(data.receivedDate, 32)
+        && validStr(data.expiryDate, 32)
+        && validNum(data.temperatureC)
+        && validNonNegNum(data.moisturePercent)
+        && validStr(data.qualityGrade, 32)
+        && validStr(data.qualityStatus, 32)
+        && validReqStr(data.status, 32);
+    }
+
+    match /inventory_batches/{batchId} {
+      allow get: if isVerified() && isValidId(batchId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(batchId) && isValidInventoryBatch(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(batchId) && isValidInventoryBatch(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'quantity', 'binCode', 'temperatureC', 'moisturePercent', 'qualityStatus', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(batchId);
+    }
+
+    // --- 19. Warehouses ---
+    function isValidWarehouse(data) {
+      return data.keys().hasAll([
+          'id', 'warehouseCode', 'name', 'storageType', 'location', 'city', 'state',
+          'totalCapacityMt', 'occupiedCapacityMt', 'temperatureC', 'humidityPercent',
+          'lastInspectionDate', 'damageWastageMt', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'warehouseCode', 'name', 'storageType', 'location', 'city', 'state',
+          'totalCapacityMt', 'occupiedCapacityMt', 'temperatureC', 'humidityPercent',
+          'lastInspectionDate', 'damageWastageMt', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.warehouseCode, 32)
+        && validReqStr(data.name, 160)
+        && validReqStr(data.storageType, 64)
+        && validStr(data.location, 160)
+        && validStr(data.city, 80)
+        && validStr(data.state, 80)
+        && validNonNegNum(data.totalCapacityMt)
+        && validNonNegNum(data.occupiedCapacityMt)
+        && validNum(data.temperatureC)
+        && validNonNegNum(data.humidityPercent)
+        && validStr(data.lastInspectionDate, 32)
+        && validNonNegNum(data.damageWastageMt)
+        && validReqStr(data.status, 32);
+    }
+
+    match /warehouses/{warehouseId} {
+      allow get: if isVerified() && isValidId(warehouseId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(warehouseId) && isValidWarehouse(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(warehouseId) && isValidWarehouse(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'occupiedCapacityMt', 'temperatureC', 'humidityPercent', 'lastInspectionDate',
+          'damageWastageMt', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(warehouseId);
+    }
+
+    // --- 20. Storage Bins ---
+    function isValidStorageBin(data) {
+      return data.keys().hasAll([
+          'id', 'binCode', 'warehouseId', 'warehouseName', 'zone', 'capacityMt',
+          'occupiedMt', 'materialName', 'batchNumber', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'binCode', 'warehouseId', 'warehouseName', 'zone', 'capacityMt',
+          'occupiedMt', 'materialName', 'batchNumber', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.binCode, 32)
+        && validReqStr(data.warehouseId, 128)
+        && validStr(data.warehouseName, 120)
+        && validStr(data.zone, 32)
+        && validNonNegNum(data.capacityMt)
+        && validNonNegNum(data.occupiedMt)
+        && validStr(data.materialName, 160)
+        && validStr(data.batchNumber, 48)
+        && validReqStr(data.status, 32);
+    }
+
+    match /storage_bins/{binId} {
+      allow get: if isVerified() && isValidId(binId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(binId) && isValidStorageBin(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(binId) && isValidStorageBin(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'occupiedMt', 'materialName', 'batchNumber', 'status', 'updatedAt'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(binId);
+    }
+
+    // --- 21. Bills of Materials ---
+    function isValidBom(data) {
+      return data.keys().hasAll([
+          'id', 'bomCode', 'productName', 'finishedMaterialId', 'rawMaterialId',
+          'rawMaterialName', 'rawQtyPerUnit', 'outputUnit', 'byProductName',
+          'byProductRatio', 'processSteps', 'standardCostPerUnit', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'bomCode', 'productName', 'finishedMaterialId', 'rawMaterialId',
+          'rawMaterialName', 'rawQtyPerUnit', 'outputUnit', 'byProductName',
+          'byProductRatio', 'processSteps', 'standardCostPerUnit', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.bomCode, 32)
+        && validReqStr(data.productName, 160)
+        && validReqStr(data.finishedMaterialId, 128)
+        && validReqStr(data.rawMaterialId, 128)
+        && validStr(data.rawMaterialName, 160)
+        && validNonNegNum(data.rawQtyPerUnit)
+        && validStr(data.outputUnit, 16)
+        && validStr(data.byProductName, 120)
+        && validNonNegNum(data.byProductRatio)
+        && validStr(data.processSteps, 300)
+        && validNonNegNum(data.standardCostPerUnit)
+        && validReqStr(data.status, 32);
+    }
+
+    match /bills_of_materials/{bomId} {
+      allow get: if isVerified() && isValidId(bomId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(bomId) && isValidBom(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(bomId) && isValidBom(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['rawQtyPerUnit', 'byProductRatio', 'standardCostPerUnit', 'status', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(bomId);
+    }
+
+    // --- 22. Production Orders ---
+    function isValidProductionOrder(data) {
+      return data.keys().hasAll([
+          'id', 'orderNumber', 'bomId', 'bomCode', 'productName', 'finishedMaterialId',
+          'rawMaterialId', 'rawMaterialName', 'warehouseId', 'plannedQty',
+          'rawMaterialRequiredQty', 'rawMaterialConsumedQty', 'actualOutputQty',
+          'byProductQty', 'wastageQty', 'wastagePercent', 'efficiencyPercent',
+          'productionCostInr', 'currentStage', 'startDate', 'dueDate', 'materialsIssued',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderNumber', 'bomId', 'bomCode', 'productName', 'finishedMaterialId',
+          'rawMaterialId', 'rawMaterialName', 'warehouseId', 'plannedQty',
+          'rawMaterialRequiredQty', 'rawMaterialConsumedQty', 'actualOutputQty',
+          'byProductQty', 'wastageQty', 'wastagePercent', 'efficiencyPercent',
+          'productionCostInr', 'currentStage', 'startDate', 'dueDate', 'materialsIssued',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.orderNumber, 32)
+        && validReqStr(data.bomId, 128)
+        && validStr(data.bomCode, 32)
+        && validReqStr(data.productName, 160)
+        && validStr(data.finishedMaterialId, 128)
+        && validStr(data.rawMaterialId, 128)
+        && validStr(data.rawMaterialName, 160)
+        && validStr(data.warehouseId, 128)
+        && validNonNegNum(data.plannedQty)
+        && validNonNegNum(data.rawMaterialRequiredQty)
+        && validNonNegNum(data.rawMaterialConsumedQty)
+        && validNonNegNum(data.actualOutputQty)
+        && validNonNegNum(data.byProductQty)
+        && validNonNegNum(data.wastageQty)
+        && validNonNegNum(data.wastagePercent)
+        && validNonNegNum(data.efficiencyPercent)
+        && validNonNegNum(data.productionCostInr)
+        && validStr(data.currentStage, 64)
+        && validStr(data.startDate, 32)
+        && validStr(data.dueDate, 32)
+        && data.materialsIssued is bool
+        && validReqStr(data.status, 32);
+    }
+
+    match /production_orders/{prodId} {
+      allow get: if isVerified() && isValidId(prodId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(prodId) && isValidProductionOrder(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(prodId) && isValidProductionOrder(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'rawMaterialConsumedQty', 'actualOutputQty', 'byProductQty', 'wastageQty',
+           'wastagePercent', 'efficiencyPercent', 'productionCostInr', 'currentStage',
+           'materialsIssued', 'status', 'updatedAt'
+         ]))
+      );
+      allow delete: if isAdmin() && isValidId(prodId);
+    }
+
+    // --- 23. Sales Orders ---
+    function isValidSalesOrder(data) {
+      return data.keys().hasAll([
+          'id', 'soNumber', 'enquiryNo', 'quotationNo', 'customerId', 'customerName',
+          'materialId', 'materialName', 'warehouseId', 'quantity', 'unit', 'unitPriceInr',
+          'discountPercent', 'gstPercent', 'gstAmountInr', 'totalAmountInr', 'orderDate',
+          'deliveryDate', 'creditCheckPassed', 'stockDispatched', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'soNumber', 'enquiryNo', 'quotationNo', 'customerId', 'customerName',
+          'materialId', 'materialName', 'warehouseId', 'quantity', 'unit', 'unitPriceInr',
+          'discountPercent', 'gstPercent', 'gstAmountInr', 'totalAmountInr', 'orderDate',
+          'deliveryDate', 'creditCheckPassed', 'stockDispatched', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.soNumber, 32)
+        && validStr(data.enquiryNo, 32)
+        && validStr(data.quotationNo, 32)
+        && validReqStr(data.customerId, 128)
+        && validReqStr(data.customerName, 160)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validStr(data.warehouseId, 128)
+        && validNonNegNum(data.quantity)
+        && validStr(data.unit, 16)
+        && validNonNegNum(data.unitPriceInr)
+        && validNonNegNum(data.discountPercent)
+        && validNonNegNum(data.gstPercent)
+        && validNonNegNum(data.gstAmountInr)
+        && validNonNegNum(data.totalAmountInr)
+        && validStr(data.orderDate, 32)
+        && validStr(data.deliveryDate, 32)
+        && data.creditCheckPassed is bool
+        && data.stockDispatched is bool
+        && validReqStr(data.status, 32);
+    }
+
+    match /sales_orders/{soId} {
+      allow get: if isVerified() && isValidId(soId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(soId) && isValidSalesOrder(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(soId) && isValidSalesOrder(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['creditCheckPassed', 'stockDispatched', 'status', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(soId);
+    }
+
+    // --- 24. Deliveries ---
+    function isValidDelivery(data) {
+      return data.keys().hasAll([
+          'id', 'deliveryNo', 'soId', 'soNumber', 'customerId', 'customerName',
+          'materialId', 'materialName', 'warehouseId', 'dispatchedQty', 'unit',
+          'dispatchDate', 'batchNumber', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'deliveryNo', 'soId', 'soNumber', 'customerId', 'customerName',
+          'materialId', 'materialName', 'warehouseId', 'dispatchedQty', 'unit',
+          'dispatchDate', 'batchNumber', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.deliveryNo, 32)
+        && validReqStr(data.soId, 128)
+        && validStr(data.soNumber, 32)
+        && validReqStr(data.customerId, 128)
+        && validStr(data.customerName, 160)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validStr(data.warehouseId, 128)
+        && validNonNegNum(data.dispatchedQty)
+        && validStr(data.unit, 16)
+        && validStr(data.dispatchDate, 32)
+        && validStr(data.batchNumber, 48)
+        && validReqStr(data.status, 32);
+    }
+
+    match /deliveries/{delId} {
+      allow get: if isVerified() && isValidId(delId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(delId) && isValidDelivery(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(delId) && isValidDelivery(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(delId);
+    }
+
+    // --- 25. Vehicles ---
+    function isValidVehicle(data) {
+      return data.keys().hasAll([
+          'id', 'vehicleNo', 'transporterName', 'vehicleType', 'capacityMt',
+          'driverName', 'driverPhone', 'coldChainEquipped', 'utilisationPercent',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'vehicleNo', 'transporterName', 'vehicleType', 'capacityMt',
+          'driverName', 'driverPhone', 'coldChainEquipped', 'utilisationPercent',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.vehicleNo, 32)
+        && validReqStr(data.transporterName, 160)
+        && validReqStr(data.vehicleType, 64)
+        && validNonNegNum(data.capacityMt)
+        && validReqStr(data.driverName, 120)
+        && validStr(data.driverPhone, 32)
+        && data.coldChainEquipped is bool
+        && validNonNegNum(data.utilisationPercent)
+        && validReqStr(data.status, 32);
+    }
+
+    match /vehicles/{vehId} {
+      allow get: if isVerified() && isValidId(vehId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(vehId) && isValidVehicle(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(vehId) && isValidVehicle(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['utilisationPercent', 'status', 'driverName', 'driverPhone', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(vehId);
+    }
+
+    // --- 26. Shipments ---
+    function isValidShipment(data) {
+      return data.keys().hasAll([
+          'id', 'shipmentNo', 'movementType', 'referenceNo', 'vehicleId', 'vehicleNo',
+          'transporterName', 'driverName', 'origin', 'destination', 'cargoMaterial',
+          'weightMt', 'distanceKm', 'freightCostInr', 'challanNo', 'ewayBillNo',
+          'podUploaded', 'dispatchDate', 'expectedArrival', 'freightPaid', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'shipmentNo', 'movementType', 'referenceNo', 'vehicleId', 'vehicleNo',
+          'transporterName', 'driverName', 'origin', 'destination', 'cargoMaterial',
+          'weightMt', 'distanceKm', 'freightCostInr', 'challanNo', 'ewayBillNo',
+          'podUploaded', 'dispatchDate', 'expectedArrival', 'freightPaid', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.shipmentNo, 32)
+        && validReqStr(data.movementType, 64)
+        && validStr(data.referenceNo, 48)
+        && validStr(data.vehicleId, 128)
+        && validStr(data.vehicleNo, 32)
+        && validStr(data.transporterName, 160)
+        && validStr(data.driverName, 120)
+        && validReqStr(data.origin, 120)
+        && validReqStr(data.destination, 120)
+        && validStr(data.cargoMaterial, 160)
+        && validNonNegNum(data.weightMt)
+        && validNonNegNum(data.distanceKm)
+        && validNonNegNum(data.freightCostInr)
+        && validStr(data.challanNo, 48)
+        && validStr(data.ewayBillNo, 48)
+        && data.podUploaded is bool
+        && validStr(data.dispatchDate, 32)
+        && validStr(data.expectedArrival, 32)
+        && data.freightPaid is bool
+        && validReqStr(data.status, 32);
+    }
+
+    match /shipments/{shipId} {
+      allow get: if isVerified() && isValidId(shipId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(shipId) && isValidShipment(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(shipId) && isValidShipment(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['podUploaded', 'freightPaid', 'status', 'ewayBillNo', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(shipId);
+    }
+
+    // --- 27. Invoices ---
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'id', 'invoiceNo', 'invoiceType', 'referenceId', 'referenceNo', 'partyId',
+          'partyName', 'subtotalInr', 'gstAmountInr', 'totalAmountInr', 'paidAmountInr',
+          'dueDate', 'invoiceDate', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'invoiceNo', 'invoiceType', 'referenceId', 'referenceNo', 'partyId',
+          'partyName', 'subtotalInr', 'gstAmountInr', 'totalAmountInr', 'paidAmountInr',
+          'dueDate', 'invoiceDate', 'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.invoiceNo, 32)
+        && validReqStr(data.invoiceType, 32)
+        && validStr(data.referenceId, 128)
+        && validStr(data.referenceNo, 32)
+        && validReqStr(data.partyId, 128)
+        && validReqStr(data.partyName, 160)
+        && validNonNegNum(data.subtotalInr)
+        && validNonNegNum(data.gstAmountInr)
+        && validNonNegNum(data.totalAmountInr)
+        && validNonNegNum(data.paidAmountInr)
+        && validStr(data.dueDate, 32)
+        && validStr(data.invoiceDate, 32)
+        && validReqStr(data.status, 32);
+    }
+
+    match /invoices/{invId} {
+      allow get: if isVerified() && isValidId(invId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(invId) && isValidInvoice(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(invId) && isValidInvoice(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        (existing().status != 'Completed' && existing().status != 'Cancelled' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['paidAmountInr', 'status', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(invId);
+    }
+
+    // --- 28. Payments ---
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+          'id', 'paymentNo', 'paymentType', 'invoiceId', 'invoiceNo', 'partyId',
+          'partyName', 'amountInr', 'paymentMethod', 'referenceUtr', 'paymentDate',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'paymentNo', 'paymentType', 'invoiceId', 'invoiceNo', 'partyId',
+          'partyName', 'amountInr', 'paymentMethod', 'referenceUtr', 'paymentDate',
+          'status', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.paymentNo, 32)
+        && validReqStr(data.paymentType, 32)
+        && validReqStr(data.invoiceId, 128)
+        && validStr(data.invoiceNo, 32)
+        && validStr(data.partyId, 128)
+        && validReqStr(data.partyName, 160)
+        && validNonNegNum(data.amountInr)
+        && validStr(data.paymentMethod, 32)
+        && validStr(data.referenceUtr, 64)
+        && validStr(data.paymentDate, 32)
+        && validReqStr(data.status, 32);
+    }
+
+    match /payments/{payId} {
+      allow get: if isVerified() && isValidId(payId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(payId) && isValidPayment(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(payId) && isValidPayment(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(payId);
+    }
+
+    // --- 29. Expenses ---
+    function isValidExpense(data) {
+      return data.keys().hasAll([
+          'id', 'expenseNo', 'category', 'costCenter', 'description', 'amountInr',
+          'budgetLimitInr', 'expenseDate', 'approvedBy', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'expenseNo', 'category', 'costCenter', 'description', 'amountInr',
+          'budgetLimitInr', 'expenseDate', 'approvedBy', 'status',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.expenseNo, 32)
+        && validReqStr(data.category, 64)
+        && validReqStr(data.costCenter, 64)
+        && validStr(data.description, 240)
+        && validNonNegNum(data.amountInr)
+        && validNonNegNum(data.budgetLimitInr)
+        && validStr(data.expenseDate, 32)
+        && validStr(data.approvedBy, 120)
+        && validReqStr(data.status, 32);
+    }
+
+    match /expenses/{expId} {
+      allow get: if isVerified() && isValidId(expId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(expId) && isValidExpense(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(expId) && isValidExpense(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedBy', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(expId);
+    }
+
+    // --- 30. Chart of Accounts ---
+    function isValidAccount(data) {
+      return data.keys().hasAll([
+          'id', 'accountCode', 'accountName', 'accountType', 'costCenter',
+          'openingBalanceInr', 'debitInr', 'creditInr', 'closingBalanceInr', 'budgetInr',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'accountCode', 'accountName', 'accountType', 'costCenter',
+          'openingBalanceInr', 'debitInr', 'creditInr', 'closingBalanceInr', 'budgetInr',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.accountCode, 32)
+        && validReqStr(data.accountName, 120)
+        && validReqStr(data.accountType, 32)
+        && validStr(data.costCenter, 64)
+        && validNum(data.openingBalanceInr)
+        && validNonNegNum(data.debitInr)
+        && validNonNegNum(data.creditInr)
+        && validNum(data.closingBalanceInr)
+        && validNonNegNum(data.budgetInr);
+    }
+
+    match /accounts/{accId} {
+      allow get: if isVerified() && isValidId(accId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(accId) && isValidAccount(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(accId) && isValidAccount(incoming()) && updateMetaValid(incoming(), existing()) && canWrite() && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['debitInr', 'creditInr', 'closingBalanceInr', 'budgetInr', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(accId);
+    }
+
+    // --- 31. Forecasts ---
+    function isValidForecast(data) {
+      return data.keys().hasAll([
+          'id', 'forecastCode', 'materialId', 'materialName', 'method', 'horizonMonths',
+          'alpha', 'historicalSeries', 'forecastSeries', 'eoq', 'reorderPoint',
+          'safetyStock', 'mapePercent', 'generatedDate',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'forecastCode', 'materialId', 'materialName', 'method', 'horizonMonths',
+          'alpha', 'historicalSeries', 'forecastSeries', 'eoq', 'reorderPoint',
+          'safetyStock', 'mapePercent', 'generatedDate',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.forecastCode, 32)
+        && validReqStr(data.materialId, 128)
+        && validStr(data.materialName, 160)
+        && validReqStr(data.method, 64)
+        && validNonNegNum(data.horizonMonths)
+        && validNonNegNum(data.alpha)
+        && data.historicalSeries is list && data.historicalSeries.size() <= 36 && (data.historicalSeries.size() == 0 || validNum(data.historicalSeries[0]))
+        && data.forecastSeries is list && data.forecastSeries.size() <= 36 && (data.forecastSeries.size() == 0 || validNum(data.forecastSeries[0]))
+        && validNonNegNum(data.eoq)
+        && validNonNegNum(data.reorderPoint)
+        && validNonNegNum(data.safetyStock)
+        && validNonNegNum(data.mapePercent)
+        && validStr(data.generatedDate, 32);
+    }
+
+    match /forecasts/{fcId} {
+      allow get: if isVerified() && isValidId(fcId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(fcId) && isValidForecast(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isAdmin() && isValidId(fcId) && isValidForecast(incoming()) && updateMetaValid(incoming(), existing());
+      allow delete: if isAdmin() && isValidId(fcId);
+    }
+
+    // --- 32. Audit Logs (Append-Only) ---
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'module', 'action', 'entityType', 'entityId', 'summary',
+          'actorUid', 'actorName', 'actorRole', 'timestampIso',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'module', 'action', 'entityType', 'entityId', 'summary',
+          'actorUid', 'actorName', 'actorRole', 'timestampIso',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.module, 64)
+        && validReqStr(data.action, 64)
+        && validReqStr(data.entityType, 64)
+        && validReqStr(data.entityId, 128)
+        && validReqStr(data.summary, 300)
+        && validReqStr(data.actorUid, 128)
+        && validStr(data.actorName, 120)
+        && validStr(data.actorRole, 64)
+        && validStr(data.timestampIso, 40);
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isVerified() && isValidId(logId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming())
+        && createMetaValid(incoming())
+        && incoming().actorUid == request.auth.uid
+        && canWrite();
+      allow update, delete: if false;
+    }
+
+    // --- 33. Notifications ---
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'message', 'category', 'severity', 'moduleCode',
+          'referenceId', 'read', 'timestampIso',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'message', 'category', 'severity', 'moduleCode',
+          'referenceId', 'read', 'timestampIso',
+          'tenantId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && validReqStr(data.title, 120)
+        && validReqStr(data.message, 300)
+        && validReqStr(data.category, 48)
+        && validReqStr(data.severity, 24)
+        && validStr(data.moduleCode, 16)
+        && validStr(data.referenceId, 128)
+        && data.read is bool
+        && validStr(data.timestampIso, 40);
+    }
+
+    match /notifications/{notifId} {
+      allow get: if isVerified() && isValidId(notifId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(notifId) && isValidNotification(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isVerified() && isValidId(notifId) && isValidNotification(incoming()) && updateMetaValid(incoming(), existing()) && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt'])
+      );
+      allow delete: if isAdmin() && isValidId(notifId);
+    }
+
+    // --- 34. Config (Seed State) ---
+    function isValidConfig(data) {
+      return data.keys().hasAll(['id', 'seeded', 'companyName', 'seededAtIso', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'seeded', 'companyName', 'seededAtIso', 'tenantId', 'createdBy', 'createdAt', 'updatedAt'])
+        && hasBaseFields(data)
+        && isValidId(data.id)
+        && data.seeded is bool
+        && validReqStr(data.companyName, 160)
+        && validStr(data.seededAtIso, 40);
+    }
+
+    match /config/{configId} {
+      allow get: if isVerified() && isValidId(configId) && existing().tenantId == 'agrosphere_industries';
+      allow list: if isVerified() && resource.data.tenantId == 'agrosphere_industries';
+      allow create: if isVerified() && isValidId(configId) && isValidConfig(incoming()) && createMetaValid(incoming()) && canWrite();
+      allow update: if isAdmin() && isValidId(configId) && isValidConfig(incoming()) && updateMetaValid(incoming(), existing());
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+  }
+}
